@@ -21,7 +21,7 @@ import java.util.UUID;
 @NoArgsConstructor
 public class AdvanceEntry {
 
-    public enum Kind { WITHDRAWAL, RETURN, EXPENSE }
+    public enum Kind { WITHDRAWAL, RETURN, EXPENSE, PROFIT_OFFSET }
 
     @Id
     @GeneratedValue(strategy = GenerationType.UUID)

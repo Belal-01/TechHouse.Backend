@@ -11,7 +11,7 @@ import lombok.Setter;
 import java.math.BigDecimal;
 import java.util.UUID;
 
-/** A company owner, or an investor who funds specific invoices. */
+/** A company owner, invoice investor, or work partner. */
 @Entity
 @Table(name = "partners")
 @Getter
@@ -21,6 +21,7 @@ public class Partner extends BaseEntity {
 
     public static final String OWNER = "OWNER";
     public static final String INVESTOR = "INVESTOR";
+    public static final String WORK = "WORK";
 
     @Column(name = "store_id", nullable = false, updatable = false)
     private UUID storeId;
@@ -28,11 +29,11 @@ public class Partner extends BaseEntity {
     @Column(nullable = false)
     private String name;
 
-    /** OWNER or INVESTOR; fixed once created. */
+    /** Fixed once created. */
     @Column(nullable = false, updatable = false, length = 20)
     private String kind;
 
-    /** Owner: their share of the company. Investor: default share of the profit on what they fund. */
+    /** Company ownership, an investor’s default invoice profit share, or the work partner’s current profit share. */
     @Column(name = "profit_percent", nullable = false, precision = 5, scale = 2)
     private BigDecimal profitPercent;
 

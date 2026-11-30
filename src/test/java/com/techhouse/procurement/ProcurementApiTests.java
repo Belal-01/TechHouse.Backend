@@ -1,5 +1,6 @@
 package com.techhouse.procurement;
 
+import com.techhouse.finance.application.InvestorSettlementService;
 import com.techhouse.identity.domain.Store;
 import com.techhouse.identity.domain.StoreMember;
 import com.techhouse.identity.domain.User;
@@ -47,6 +48,7 @@ class ProcurementApiTests {
     @Autowired StoreMemberRepository storeMemberRepository;
     @Autowired PasswordEncoder passwordEncoder;
     @Autowired JdbcTemplate jdbc;
+    @Autowired InvestorSettlementService investorSettlements;
 
     private final HttpClient http = HttpClient.newHttpClient();
     private final JsonMapper json = JsonMapper.builder().build();
@@ -453,6 +455,10 @@ class ProcurementApiTests {
         JsonNode account = call("GET", statement, null).data();
         assertEquals(0, new BigDecimal("500").compareTo(dec(account.path("capitalAvailableUsd"))));
         assertEquals(0, new BigDecimal("100").compareTo(dec(account.path("profitAvailableUsd"))));
+        var zone = java.time.ZoneId.of("Asia/Damascus");
+        var saleDate = java.time.LocalDate.now(zone);
+        assertEquals(0, new BigDecimal("100").compareTo(investorSettlements.profitBetween(STORE, zone, saleDate, saleDate)));
+        assertEquals(0, investorSettlements.profitBetween(STORE, zone, saleDate.minusDays(1), saleDate.minusDays(1)).signum());
         assertEquals("INVESTOR_BALANCE_INSUFFICIENT", call("POST", statement + "/payout",
                 Map.of("kind", "PROFIT_PAYOUT", "accountId", box, "amount", 101)).code());
         Reply paid = call("POST", statement + "/payout", Map.of("kind", "PROFIT_PAYOUT", "accountId", box, "amount", 40));

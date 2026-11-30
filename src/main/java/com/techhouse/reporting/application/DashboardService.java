@@ -73,6 +73,16 @@ public class DashboardService {
         Timestamp end = Timestamp.from(to.plusDays(1).atStartOfDay(zone).toInstant());
         Rate rate = rate(storeId);
 
+        Pnl pnl = profitAndLoss(storeId, zone, from, to);
+        return new Dashboard(new Period(from, to), pnl, profitShare(storeId, pnl.netProfitUsd()), wealth(storeId).totals(), pending(storeId),
+                series(storeId, zone, from, to), ChronoUnit.DAYS.between(from, to) > 62 ? "MONTH" : "DAY",
+                topProducts(storeId, start, end), returns(storeId, start, end, pnl.deliveredOrders()), alerts(storeId), rate);
+    }
+
+    @Transactional(readOnly = true)
+    public Pnl profitAndLoss(UUID storeId, ZoneId zone, LocalDate from, LocalDate to) {
+        Timestamp start = Timestamp.from(from.atStartOfDay(zone).toInstant());
+        Timestamp end = Timestamp.from(to.plusDays(1).atStartOfDay(zone).toInstant());
         BigDecimal revenue = sum("select coalesce(sum(" + REVENUE_USD + "), 0) from orders o "
                 + "where o.store_id = ? and o.status = 'DELIVERED' and o.delivered_at >= ? and o.delivered_at < ?", storeId, start, end);
         BigDecimal cogs = sum("""
@@ -93,11 +103,7 @@ public class DashboardService {
         int delivered = count("select count(*) from orders where store_id = ? and status = 'DELIVERED' and delivered_at >= ? and delivered_at < ?",
                 storeId, start, end);
         BigDecimal gross = revenue.subtract(cogs);
-        Pnl pnl = new Pnl(money(revenue), money(cogs), money(gross), money(expenses), money(gross.subtract(expenses)), delivered);
-
-        return new Dashboard(new Period(from, to), pnl, profitShare(storeId, pnl.netProfitUsd()), wealth(storeId).totals(), pending(storeId),
-                series(storeId, zone, from, to), ChronoUnit.DAYS.between(from, to) > 62 ? "MONTH" : "DAY",
-                topProducts(storeId, start, end), returns(storeId, start, end, delivered), alerts(storeId), rate);
+        return new Pnl(money(revenue), money(cogs), money(gross), money(expenses), money(gross.subtract(expenses)), delivered);
     }
 
     @Transactional(readOnly = true)

@@ -152,6 +152,13 @@ public class AdvanceService {
                 }, storeId, personId);
     }
 
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+    public void offsetFromProfit(UUID storeId, UUID personId, String currency, BigDecimal amount, String note) {
+        StaffPerson person = find(storeId, personId, true);
+        requireOwed(storeId, personId, currency, amount);
+        entry(storeId, person, AdvanceEntry.Kind.PROFIT_OFFSET, currency, amount.negate(), null, null, note);
+    }
+
     // ---- Internals -------------------------------------------------------------------
 
     /** Returning or spending more than the person holds would make the shop owe them: refused. */

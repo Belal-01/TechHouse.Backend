@@ -437,8 +437,83 @@ class OrderLifecycleTests {
         assertMoney("111.59", withInstallations.path("pnl").path("netProfitUsd"));
         assertMoney("111.59", withInstallations.path("series").get(0).path("netProfitUsd"));
 
+        verifyWorkPartner(run, hand, rentId, person, java.time.LocalDate.parse(today));
+
         // The ledger can't be edited and the status history names who changed what, so the data stays
         // (as in production); only the store access is removed.
         jdbc.update("delete from store_members where user_id = ?", user.getId());
     }
+
+    private void verifyWorkPartner(String run, UUID hand, UUID category, String profilePath, java.time.LocalDate today) throws Exception {
+        var lossDay = today.minusDays(3);
+        var profitDay = today.minusDays(2);
+        String profileId = profilePath.substring(profilePath.lastIndexOf('/') + 1);
+        assertEquals(200, call("POST", profilePath + "/withdraw", Map.of(
+                "accountId", hand, "currency", "USD", "amount", 40)).status());
+
+        Reply created = call("POST", "/finance/partners", Map.of(
+                "name", "Work " + run, "kind", "WORK", "profitPercent", 25,
+                "startDate", lossDay.toString(), "advanceProfileId", profileId));
+        assertEquals(201, created.status(), created.body().toString());
+        assertEquals(profileId, created.data().path("advanceProfileId").asString());
+        String path = "/finance/partners/" + created.data().path("id").asString() + "/work";
+        assertEquals("INVALID_WORK_PERIOD", call("GET", path + "/preview?through=" + today, null).code());
+
+        assertEquals(201, call("POST", "/finance/expenses", Map.of("categoryId", category, "amount", 200,
+                "currency", "USD", "accountId", hand, "expenseDate", lossDay.toString(), "description", "Prior loss")).status());
+        BigDecimal beforeApproval = box(hand, "USD");
+        JsonNode loss = approveWorkPeriod(path, lossDay);
+        assertMoney("200", loss.path("lossUsd"));
+        assertMoney("0", loss.path("shareUsd"));
+        assertEquals(0, beforeApproval.compareTo(box(hand, "USD")));
+
+        Reply changedRate = call("PUT", path.substring(0, path.lastIndexOf('/')), Map.of(
+                "name", "Work " + run, "profitPercent", 30, "version", created.data().path("version").asInt()));
+        assertEquals(200, changedRate.status(), changedRate.body().toString());
+
+        Reply laterJob = call("POST", "/installations", Map.of("id", UUID.randomUUID(), "customer", "Work profit",
+                "date", profitDay.toString(), "receivedUsd", 600, "materialsUsd", 0, "technicianUsd", 0, "receiptAccountId", hand));
+        assertEquals(200, laterJob.status(), laterJob.body().toString());
+        beforeApproval = box(hand, "USD");
+        JsonNode earning = approveWorkPeriod(path, profitDay);
+        assertMoney("100", earning.path("shareUsd"));
+        assertMoney("0", earning.path("lossUsd"));
+        assertEquals(0, beforeApproval.compareTo(box(hand, "USD")));
+        assertEquals("INVALID_WORK_PERIOD", call("POST", path + "/approve", Map.of(
+                "through", profitDay.toString(), "token", earning.path("token").asString())).code());
+
+        Map<String, Object> withdrawal = Map.of("requestId", UUID.randomUUID(), "date", today.toString(),
+                "amount", "40.0000", "currency", "USD", "accountId", hand);
+        assertEquals(200, call("POST", path + "/withdraw", withdrawal).status());
+        assertEquals(200, call("POST", path + "/withdraw", withdrawal).status());
+        assertEquals(0, beforeApproval.subtract(new BigDecimal("40")).compareTo(box(hand, "USD")));
+        assertEquals("WORK_BALANCE_INSUFFICIENT", call("POST", path + "/withdraw", Map.of(
+                "requestId", UUID.randomUUID(), "date", today.toString(), "amount", 61, "currency", "USD", "accountId", hand)).code());
+        assertEquals(200, call("POST", path + "/offset", Map.of(
+                "requestId", UUID.randomUUID(), "date", today.toString(), "amount", 20, "currency", "USD")).status());
+        assertEquals(0, beforeApproval.subtract(new BigDecimal("40")).compareTo(box(hand, "USD")));
+        JsonNode statement = call("GET", path, null).data();
+        assertMoney("40", statement.path("availableUsd"));
+        assertMoney("20", statement.path("owedUsd"));
+        assertEquals(2, statement.path("payments").size());
+        assertEquals(today.minusDays(1).toString(), statement.path("from").asString());
+        assertEquals("PROFIT_OFFSET", call("GET", profilePath + "/entries", null).data().get(0).path("kind").asString());
+
+        // A backdated expense becomes an adjustment on the next approval.
+        assertEquals(201, call("POST", "/finance/expenses", Map.of("categoryId", category, "amount", 20,
+                "currency", "USD", "accountId", hand, "expenseDate", profitDay.toString(), "description", "Late cost")).status());
+        JsonNode correction = approveWorkPeriod(path, today.minusDays(1));
+        assertMoney("-20", correction.path("batches").get(0).path("adjustmentUsd"));
+        assertMoney("20", correction.path("lossUsd"));
+    }
+
+    private JsonNode approveWorkPeriod(String path, java.time.LocalDate through) throws Exception {
+        Reply preview = call("GET", path + "/preview?through=" + through, null);
+        assertEquals(200, preview.status(), preview.body().toString());
+        Reply approval = call("POST", path + "/approve", Map.of(
+                "through", through.toString(), "token", preview.data().path("token").asString()));
+        assertEquals(200, approval.status(), approval.body().toString());
+        return preview.data();
+    }
+
 }

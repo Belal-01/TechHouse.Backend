@@ -5,6 +5,7 @@ import com.techhouse.finance.web.dto.PartnerDtos;
 import com.techhouse.shared.exception.BusinessException;
 import com.techhouse.shared.exception.ResourceNotFoundException;
 import jakarta.persistence.EntityManager;
+import jakarta.persistence.LockModeType;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -13,15 +14,14 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
-/**
- * The people who put their own money into invoices: the company owners, and investors who fund specific invoices.
- * Their money never passes through a box, so it is not a cash movement; it is recorded on the invoice payments.
- */
+/** Manages company owners, invoice investors, and the work partner's shared profile. */
 @Service
 @RequiredArgsConstructor
 public class PartnerService {
@@ -44,13 +44,19 @@ public class PartnerService {
         Map<UUID, UUID> advanceProfiles = new HashMap<>();
         jdbc.query("select partner_id, id from staff_people where store_id = ? and partner_id is not null",
                 rs -> { advanceProfiles.put(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class)); }, storeId);
+        Map<UUID, BigDecimal> workBalances = new HashMap<>();
+        jdbc.query("""
+                select p.id, coalesce((select sum(a.share_usd) from work_partner_approvals a where a.partner_id = p.id), 0)
+                    - coalesce((select sum(m.usd) from work_partner_payments m where m.partner_id = p.id), 0)
+                from partners p where p.store_id = ? and p.kind = 'WORK'""",
+                rs -> { workBalances.put(rs.getObject(1, UUID.class), rs.getBigDecimal(2)); }, storeId);
         return em.createQuery("select p from Partner p where p.storeId = :store order by p.kind desc, p.name", Partner.class)
                 .setParameter("store", storeId).getResultList().stream()
                 .map(p -> {
                     Funded f = funded.getOrDefault(p.getId(), new Funded(BigDecimal.ZERO, 0));
                     return new PartnerDtos.PartnerResponse(p.getId(), p.getName(), p.getKind(),
                             p.getProfitPercent().stripTrailingZeros(), p.getPhone(), p.getNotes(), p.isActive(),
-                            f.usd().setScale(2, RoundingMode.HALF_UP), f.invoices(), p.getVersion(), advanceProfiles.get(p.getId()));
+                            f.usd().setScale(2, RoundingMode.HALF_UP), f.invoices(), p.getVersion(), advanceProfiles.get(p.getId()), workBalances.get(p.getId()));
                 })
                 .toList();
     }
@@ -64,7 +70,20 @@ public class PartnerService {
     @Transactional
     public PartnerDtos.PartnerResponse create(UUID storeId, PartnerDtos.PartnerRequest r) {
         if (r.kind() == null) {
-            throw BusinessException.onField(HttpStatus.BAD_REQUEST, "VALIDATION_ERROR", "kind", "Choose owner or investor");
+            throw BusinessException.onField(HttpStatus.BAD_REQUEST, "VALIDATION_ERROR", "kind", "Choose a partner type");
+        }
+        LocalDate start = null;
+        if (Partner.WORK.equals(r.kind())) {
+            jdbc.queryForObject("select id from stores where id = ? for update", UUID.class, storeId);
+            if (Boolean.TRUE.equals(jdbc.queryForObject("select exists(select 1 from partners where store_id = ? and kind = 'WORK')",
+                    Boolean.class, storeId))) {
+                throw BusinessException.onField(HttpStatus.CONFLICT, "WORK_PARTNER_EXISTS", "kind", "A work partner already exists");
+            }
+            LocalDate today = LocalDate.now(zone(storeId));
+            start = r.startDate() == null ? today : r.startDate();
+            if (start.isAfter(today) || start.isBefore(today.minusYears(10))) {
+                throw BusinessException.onField(HttpStatus.BAD_REQUEST, "INVALID_WORK_PERIOD", "startDate", "Choose a valid start date");
+            }
         }
         String name = r.name().trim();
         requireUniqueName(storeId, name, null);
@@ -74,26 +93,43 @@ public class PartnerService {
         apply(p, r, name);
         em.persist(p);
         em.flush();
-        int linked = jdbc.update("""
+        if (start != null) saveRate(p, start);
+        int linked;
+        if (start != null && r.advanceProfileId() != null) {
+            linked = jdbc.update("""
+                    update staff_people set partner_id = ?
+                    where id = ? and store_id = ? and partner_id is null
+                    """, p.getId(), r.advanceProfileId(), storeId);
+            if (linked == 0) {
+                throw BusinessException.onField(HttpStatus.CONFLICT, "WORK_PROFILE_UNAVAILABLE", "advanceProfileId",
+                        "Advance profile is already linked or unavailable");
+            }
+        } else {
+            linked = jdbc.update("""
                 update staff_people set partner_id = ?
                 where store_id = ? and partner_id is null and lower(name) = lower(?)
                   and nullif(regexp_replace(phone, '[^0-9]', '', 'g'), '') =
                       nullif(regexp_replace(cast(? as text), '[^0-9]', '', 'g'), '')""",
                 p.getId(), storeId, name, p.getPhone());
+        }
         if (linked == 0) jdbc.update("insert into staff_people (id, store_id, partner_id) values (?, ?, ?)", p.getId(), storeId, p.getId());
         return get(storeId, p.getId());
     }
 
     @Transactional
     public PartnerDtos.PartnerResponse update(UUID storeId, UUID id, PartnerDtos.PartnerRequest r) {
-        Partner p = find(storeId, id);
+        Partner p = require(storeId, id, true);
         if (r.version() == null || !r.version().equals(p.getVersion())) {
             throw new BusinessException(HttpStatus.CONFLICT, "CONCURRENT_MODIFICATION", "The record was modified by someone else");
         }
         String name = r.name().trim();
         requireUniqueName(storeId, name, id);
+        BigDecimal previousRate = p.getProfitPercent();
         apply(p, r, name);
         em.flush();
+        if (Partner.WORK.equals(p.getKind()) && previousRate.compareTo(p.getProfitPercent()) != 0) {
+            saveRate(p, LocalDate.now(zone(storeId)));
+        }
         return get(storeId, id);
     }
 
@@ -120,10 +156,21 @@ public class PartnerService {
         return p;
     }
 
-    private Partner find(UUID storeId, UUID id) {
-        Partner p = em.find(Partner.class, id);
+    Partner require(UUID storeId, UUID id, boolean lock) {
+        Partner p = lock ? em.find(Partner.class, id, LockModeType.PESSIMISTIC_WRITE) : em.find(Partner.class, id);
         if (p == null || !p.getStoreId().equals(storeId)) throw new ResourceNotFoundException("PARTNER_NOT_FOUND", "Partner", id);
         return p;
+    }
+
+    ZoneId zone(UUID storeId) {
+        return ZoneId.of(jdbc.queryForObject("select timezone from stores where id = ?", String.class, storeId));
+    }
+
+    private void saveRate(Partner partner, LocalDate date) {
+        jdbc.update("""
+                insert into work_partner_rates (partner_id, effective_on, percent) values (?, ?, ?)
+                on conflict (partner_id, effective_on) do update set percent = excluded.percent""",
+                partner.getId(), date, partner.getProfitPercent());
     }
 
     private void requireUniqueName(UUID storeId, String name, UUID exceptId) {
@@ -139,7 +186,7 @@ public class PartnerService {
         p.setProfitPercent(r.profitPercent().setScale(2, RoundingMode.HALF_UP));
         p.setPhone(blankToNull(r.phone()));
         p.setNotes(blankToNull(r.notes()));
-        if (r.active() != null) p.setActive(r.active());
+        if (!Partner.WORK.equals(p.getKind()) && r.active() != null) p.setActive(r.active());
     }
 
     private static String blankToNull(String s) {
